@@ -1,0 +1,1018 @@
+#!/usr/bin/env python3
+"""ws-repo: Safely dehydrate and hydrate local Git repositories in a workspace.
+
+Frees disk space by removing repository contents while preserving the project
+directory, a lightweight metadata stub (.ws-repo.json), and gitignored local
+configuration files (e.g. .env*). Archived projects can be restored in-place
+with their remotes, tracking branches, and local git configuration intact.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import datetime as dt
+import fnmatch
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+STUB_FILENAME = ".ws-repo.json"
+STUB_SCHEMA_VERSION = 1
+DEFAULT_ROOT = Path(os.environ.get("WS_REPO_ROOT", str(Path.home() / "Workspace")))
+
+SKIP_WALK_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        ".cache",
+        "__pycache__",
+        ".gradle",
+        "vendor",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+    }
+)
+
+PRESERVE_PATTERNS = (
+    ".env",
+    ".env.*",
+    "*.local.json",
+    "*.local.yaml",
+    "*.local.yml",
+    "*.local.toml",
+    ".npmrc",
+    ".pypirc",
+    "local.properties",
+    "appsettings.Development.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    ".secrets",
+)
+
+PRESERVE_EXCLUDE_SUFFIXES = (
+    ".example",
+    ".sample",
+    ".template",
+    ".dist",
+)
+
+LOCAL_GIT_CONFIG_KEYS = (
+    "user.name",
+    "user.email",
+    "user.signingkey",
+    "commit.gpgsign",
+    "tag.gpgsign",
+    "core.sshcommand",
+    "core.autocrlf",
+    "pull.rebase",
+    "push.default",
+)
+
+
+@dataclass
+class BranchInfo:
+    name: str
+    upstream: str | None
+    track: str
+    commit: str | None = None
+    unpushed_count: int = 0
+
+
+@dataclass
+class RepoAudit:
+    path: Path
+    state: str  # "ACTIVE" or "ARCHIVED"
+    size_bytes: int
+    safe: bool = False
+    blockers: list[str] = field(default_factory=list)
+    remotes: dict[str, str] = field(default_factory=dict)
+    head_branch: str | None = None
+    head_commit: str | None = None
+    branches: list[BranchInfo] = field(default_factory=list)
+    local_config: dict[str, str] = field(default_factory=dict)
+    preserved_files: list[str] = field(default_factory=list)
+    archived_at: str | None = None
+    stub: dict | None = None
+
+
+def run_git(repo_path: Path, args: list[str], *, input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo_path), *args],
+        input=input_bytes,
+        capture_output=True,
+        check=False,
+    )
+
+
+def format_size(num_bytes: int) -> str:
+    units = ("B", "KB", "MB", "GB", "TB")
+    value = float(num_bytes)
+    for unit in units:
+        if value < 1024.0 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(value)} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def dir_size_bytes(path: Path) -> int:
+    du = shutil.which("du")
+    if du:
+        proc = subprocess.run(
+            [du, "-sb", "--", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            try:
+                return int(proc.stdout.split("\t", 1)[0])
+            except ValueError:
+                pass
+
+    total = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            total += entry.stat(follow_symlinks=False).st_size
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def audit_all_projects(projects: list[Path]) -> list[RepoAudit]:
+    if len(projects) <= 1:
+        return [audit_project(p) for p in projects]
+    workers = min(8, len(projects))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(audit_project, projects))
+
+
+def discover_projects(root: Path) -> list[Path]:
+    """Find active (.git) and archived (.ws-repo.json) project directories under root."""
+    if not root.exists():
+        return []
+
+    found: list[Path] = []
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+
+        names = {e.name for e in entries}
+        if ".git" in names or STUB_FILENAME in names:
+            found.append(current)
+            continue
+
+        for entry in sorted(entries, key=lambda e: e.name, reverse=True):
+            if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
+                if entry.name.startswith(".") or entry.name in SKIP_WALK_DIRS:
+                    continue
+                stack.append(Path(entry.path))
+
+    return sorted(found)
+
+
+def matches_preserve_pattern(filename: str) -> bool:
+    for suffix in PRESERVE_EXCLUDE_SUFFIXES:
+        if filename.endswith(suffix):
+            return False
+    return any(fnmatch.fnmatch(filename, pat) for pat in PRESERVE_PATTERNS)
+
+
+def find_preserved_files(repo_path: Path) -> list[str]:
+    """Return relative POSIX paths of gitignored local config files to preserve."""
+    candidates: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(repo_path):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in SKIP_WALK_DIRS and not (Path(dirpath) / d).is_symlink()
+        ]
+        for fname in filenames:
+            if fname == STUB_FILENAME:
+                continue
+            if matches_preserve_pattern(fname):
+                rel = (Path(dirpath) / fname).relative_to(repo_path).as_posix()
+                candidates.append(rel)
+
+    if not candidates:
+        return []
+
+    payload = ("\0".join(candidates) + "\0").encode("utf-8")
+    proc = run_git(repo_path, ["check-ignore", "--stdin", "-z"], input_bytes=payload)
+    if proc.returncode not in (0, 1):
+        return []
+
+    ignored = [
+        item.decode("utf-8", errors="replace")
+        for item in proc.stdout.split(b"\0")
+        if item
+    ]
+    return sorted(set(ignored))
+
+
+def find_unpreserved_untracked(repo_path: Path, preserved_files: Iterable[str]) -> list[str]:
+    """Return untracked/ignored paths that will be trashed (neither tracked by Git nor preserved)."""
+    proc = run_git(
+        repo_path,
+        ["status", "--ignored=matching", "--untracked-files=normal", "--porcelain=v1", "-z"],
+    )
+    if proc.returncode != 0:
+        return []
+
+    preserved_set = {p.rstrip("/") for p in preserved_files}
+    raw_entries = proc.stdout.split(b"\0")
+    results: list[str] = []
+    i = 0
+    while i < len(raw_entries):
+        entry = raw_entries[i]
+        if not entry:
+            i += 1
+            continue
+        text = entry.decode("utf-8", errors="replace")
+        if len(text) < 4:
+            i += 1
+            continue
+        code = text[:2]
+        rel = text[3:]
+        if "R" in code or "C" in code:
+            i += 2
+            continue
+        i += 1
+
+        if code not in ("!!", "??"):
+            continue
+        norm = rel.rstrip("/")
+        if norm == STUB_FILENAME or norm in preserved_set:
+            continue
+        if rel.endswith("/") and any(p.startswith(rel) for p in preserved_set):
+            results.append(f"{rel} (excluding preserved)")
+        else:
+            results.append(rel)
+
+    return sorted(set(results))
+
+
+def read_remotes(repo_path: Path) -> dict[str, str]:
+    proc = run_git(repo_path, ["remote"])
+    if proc.returncode != 0:
+        return {}
+    remotes: dict[str, str] = {}
+    for name in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        name = name.strip()
+        if not name:
+            continue
+        url_proc = run_git(repo_path, ["remote", "get-url", name])
+        if url_proc.returncode == 0:
+            remotes[name] = url_proc.stdout.decode("utf-8", errors="replace").strip()
+    return remotes
+
+
+def read_local_git_config(repo_path: Path) -> dict[str, str]:
+    proc = run_git(repo_path, ["config", "--local", "--list"])
+    if proc.returncode != 0:
+        return {}
+    result: dict[str, str] = {}
+    allowed = set(LOCAL_GIT_CONFIG_KEYS)
+    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key_lower = key.strip().lower()
+        if key_lower in allowed and val.strip():
+            result[key_lower] = val.strip()
+    return result
+
+
+def audit_project(path: Path) -> RepoAudit:
+    size = dir_size_bytes(path)
+    stub_file = path / STUB_FILENAME
+    git_entry = path / ".git"
+
+    if not git_entry.exists() and stub_file.exists():
+        try:
+            stub = json.loads(stub_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return RepoAudit(
+                path=path,
+                state="ARCHIVED",
+                size_bytes=size,
+                safe=False,
+                blockers=[f"corrupt stub file: {exc}"],
+            )
+        return RepoAudit(
+            path=path,
+            state="ARCHIVED",
+            size_bytes=size,
+            safe=True,
+            remotes=stub.get("remotes", {}),
+            head_branch=stub.get("head_branch"),
+            head_commit=stub.get("head_commit"),
+            branches=[
+                BranchInfo(
+                    name=b["name"],
+                    upstream=b.get("upstream"),
+                    track="",
+                    commit=b.get("commit"),
+                )
+                for b in stub.get("branches", [])
+            ],
+            local_config=stub.get("local_config", {}),
+            preserved_files=stub.get("preserved_files", []),
+            archived_at=stub.get("archived_at"),
+            stub=stub,
+        )
+
+    audit = RepoAudit(path=path, state="ACTIVE", size_bytes=size)
+    blockers: list[str] = []
+
+    remotes = read_remotes(path)
+    audit.remotes = remotes
+    if not remotes:
+        blockers.append("no remote configured")
+
+    status_proc = run_git(path, ["status", "--porcelain=v1", "--untracked-files=normal"])
+    if status_proc.returncode != 0:
+        blockers.append("failed to read git status")
+    else:
+        dirty_lines = [
+            line
+            for line in status_proc.stdout.decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        if dirty_lines:
+            blockers.append(f"uncommitted or untracked changes ({len(dirty_lines)} item(s))")
+
+    stash_proc = run_git(path, ["stash", "list"])
+    if stash_proc.returncode == 0:
+        stashes = [
+            line
+            for line in stash_proc.stdout.decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        if stashes:
+            blockers.append(f"{len(stashes)} stash(es) present")
+
+    head_ref_proc = run_git(path, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    if head_ref_proc.returncode == 0:
+        audit.head_branch = head_ref_proc.stdout.decode("utf-8", errors="replace").strip()
+
+    head_sha_proc = run_git(path, ["rev-parse", "--verify", "HEAD"])
+    if head_sha_proc.returncode == 0:
+        audit.head_commit = head_sha_proc.stdout.decode("utf-8", errors="replace").strip()
+
+    if audit.head_branch is None and audit.head_commit is not None:
+        contains_proc = run_git(path, ["branch", "-r", "--contains", audit.head_commit])
+        if not contains_proc.stdout.decode("utf-8", errors="replace").strip():
+            blockers.append("detached HEAD commit is not on any remote branch")
+
+    branches_proc = run_git(
+        path,
+        [
+            "for-each-ref",
+            "--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(objectname)",
+            "refs/heads",
+        ],
+    )
+    if branches_proc.returncode == 0:
+        for line in branches_proc.stdout.decode("utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            b_name = parts[0]
+            b_upstream = parts[1] if len(parts) > 1 and parts[1] else None
+            b_track = parts[2] if len(parts) > 2 else ""
+            b_commit = parts[3] if len(parts) > 3 and parts[3] else None
+            unpushed = 0
+
+            if not b_upstream or "gone" in b_track:
+                cnt_proc = run_git(path, ["rev-list", "--count", b_name, "--not", "--remotes"])
+                if cnt_proc.returncode != 0:
+                    blockers.append(f"branch '{b_name}' could not verify remote sync")
+                else:
+                    unpushed = int(cnt_proc.stdout.decode("utf-8", errors="replace").strip() or "0")
+                    if unpushed > 0:
+                        reason = "upstream is gone" if "gone" in b_track else "no upstream"
+                        blockers.append(
+                            f"branch '{b_name}' has {unpushed} unpushed commit(s) ({reason})"
+                        )
+            elif "ahead" in b_track:
+                blockers.append(f"branch '{b_name}' has unpushed commits ({b_track.strip('[]')})")
+
+            audit.branches.append(
+                BranchInfo(
+                    name=b_name,
+                    upstream=b_upstream,
+                    track=b_track,
+                    commit=b_commit,
+                    unpushed_count=unpushed,
+                )
+            )
+
+    if (path / ".gitmodules").exists():
+        sub_proc = run_git(path, ["submodule", "status"])
+        if sub_proc.returncode == 0:
+            for line in sub_proc.stdout.decode("utf-8", errors="replace").splitlines():
+                if line.startswith(("+", "U")):
+                    blockers.append("submodule has uncommitted or unpushed changes")
+                    break
+
+    audit.local_config = read_local_git_config(path)
+    audit.preserved_files = find_preserved_files(path)
+    audit.blockers = blockers
+    audit.safe = len(blockers) == 0
+    return audit
+
+
+def collect_removal_targets(repo_path: Path, keep_rel_paths: Iterable[str]) -> list[Path]:
+    """Return minimal list of paths to remove while preserving keep_rel_paths and their parents."""
+    keep_exact: set[Path] = {(repo_path / STUB_FILENAME).resolve()}
+    keep_ancestors: set[Path] = {repo_path.resolve()}
+
+    for rel in keep_rel_paths:
+        full = (repo_path / rel).resolve()
+        keep_exact.add(full)
+        for parent in full.parents:
+            keep_ancestors.add(parent)
+            if parent == repo_path.resolve():
+                break
+
+    targets: list[Path] = []
+
+    def walk_dir(directory: Path) -> None:
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            entry_path = Path(entry.path)
+            resolved = entry_path.resolve() if not entry.is_symlink() else entry_path
+            if resolved in keep_exact:
+                continue
+            if not entry.is_symlink() and entry.is_dir(follow_symlinks=False) and resolved in keep_ancestors:
+                walk_dir(entry_path)
+            else:
+                targets.append(entry_path)
+
+    walk_dir(repo_path)
+    return targets
+
+
+def remove_paths(paths: list[Path], *, permanent: bool) -> None:
+    if not paths:
+        return
+    if permanent:
+        for p in paths:
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+            elif p.is_dir():
+                shutil.rmtree(p)
+        return
+
+    gio = shutil.which("gio")
+    if not gio:
+        raise RuntimeError(
+            "'gio' not found for safe trash removal. Install glib2 or pass --permanent."
+        )
+
+    chunk_size = 100
+    for i in range(0, len(paths), chunk_size):
+        chunk = [str(p) for p in paths[i : i + chunk_size]]
+        proc = subprocess.run(
+            [gio, "trash", "--", *chunk],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"gio trash failed: {proc.stderr.strip()}")
+
+
+def build_stub(audit: RepoAudit) -> dict:
+    return {
+        "schema_version": STUB_SCHEMA_VERSION,
+        "archived_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "remotes": audit.remotes,
+        "head_branch": audit.head_branch,
+        "head_commit": audit.head_commit,
+        "branches": [
+            {"name": b.name, "upstream": b.upstream, "commit": b.commit}
+            for b in audit.branches
+        ],
+        "local_config": audit.local_config,
+        "preserved_files": audit.preserved_files,
+    }
+
+
+def prune_project(path: Path, *, dry_run: bool = False, permanent: bool = False) -> tuple[bool, str]:
+    path = path.resolve()
+    audit = audit_project(path)
+    if audit.state != "ACTIVE":
+        return False, f"Skipped {path}: already archived."
+    if not audit.safe:
+        reasons = "; ".join(audit.blockers)
+        return False, f"Blocked {path}: {reasons}"
+
+    targets = collect_removal_targets(path, audit.preserved_files)
+    if dry_run:
+        preserved_msg = ", ".join(audit.preserved_files) if audit.preserved_files else "none"
+        return (
+            True,
+            f"[DRY-RUN] Would prune {path} ({format_size(audit.size_bytes)}), "
+            f"removing {len(targets)} top-level/nested item(s), preserving: {preserved_msg}",
+        )
+
+    stub = build_stub(audit)
+    stub_path = path / STUB_FILENAME
+    tmp_stub = path / f"{STUB_FILENAME}.tmp"
+    tmp_stub.write_text(json.dumps(stub, indent=2) + "\n", encoding="utf-8")
+    tmp_stub.replace(stub_path)
+
+    remove_paths(targets, permanent=permanent)
+    mode = "permanently deleted" if permanent else "moved to trash"
+    return True, f"Pruned {path} ({format_size(audit.size_bytes)} {mode}). Stub saved at {STUB_FILENAME}."
+
+
+def restore_project(path: Path, *, dry_run: bool = False) -> tuple[bool, str]:
+    path = path.resolve()
+    stub_path = path / STUB_FILENAME
+    git_dir = path / ".git"
+
+    if git_dir.exists():
+        return False, f"Skipped {path}: already an active Git repository."
+    if not stub_path.exists():
+        return False, f"Skipped {path}: no {STUB_FILENAME} stub found."
+
+    try:
+        stub = json.loads(stub_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"Failed {path}: corrupt stub ({exc})."
+
+    remotes: dict[str, str] = stub.get("remotes", {})
+    if not remotes:
+        return False, f"Failed {path}: stub contains no remotes."
+
+    head_branch: str | None = stub.get("head_branch")
+    head_commit: str | None = stub.get("head_commit")
+    branches: list[dict] = stub.get("branches", [])
+    local_config: dict[str, str] = stub.get("local_config", {})
+
+    if dry_run:
+        primary_remote = remotes.get("origin") or next(iter(remotes.values()))
+        target_ref = head_branch or head_commit or "default"
+        return (
+            True,
+            f"[DRY-RUN] Would restore {path} from {primary_remote} (ref: {target_ref}, "
+            f"{len(branches)} branch(es), {len(local_config)} local config key(s)).",
+        )
+
+    def rollback_git() -> None:
+        if git_dir.exists():
+            shutil.rmtree(git_dir, ignore_errors=True)
+
+    init_proc = run_git(path, ["init"])
+    if init_proc.returncode != 0:
+        rollback_git()
+        return False, f"Failed {path}: git init failed: {init_proc.stderr.decode(errors='replace').strip()}"
+
+    for r_name, r_url in remotes.items():
+        add_proc = run_git(path, ["remote", "add", r_name, r_url])
+        if add_proc.returncode != 0:
+            rollback_git()
+            return False, f"Failed {path}: git remote add {r_name} failed."
+
+    for key, val in local_config.items():
+        run_git(path, ["config", "--local", key, val])
+
+    fetch_proc = run_git(path, ["fetch", "--all", "--prune"])
+    if fetch_proc.returncode != 0:
+        rollback_git()
+        err = fetch_proc.stderr.decode("utf-8", errors="replace").strip()
+        return False, f"Failed {path}: git fetch failed: {err}"
+
+    branch_map = {b["name"]: b for b in branches if b.get("name")}
+
+    checked_out = False
+    if head_branch:
+        b_meta = branch_map.get(head_branch, {})
+        upstream = b_meta.get("upstream")
+        commit = b_meta.get("commit") or head_commit
+        if upstream:
+            co_proc = run_git(path, ["checkout", "-B", head_branch, upstream])
+            if co_proc.returncode == 0:
+                run_git(path, ["branch", f"--set-upstream-to={upstream}", head_branch])
+                checked_out = True
+        if not checked_out and commit:
+            co_proc = run_git(path, ["checkout", "-B", head_branch, commit])
+            checked_out = co_proc.returncode == 0
+        if not checked_out:
+            default_remote = "origin" if "origin" in remotes else next(iter(remotes))
+            fallback_up = f"{default_remote}/{head_branch}"
+            co_proc = run_git(path, ["checkout", "-B", head_branch, fallback_up])
+            if co_proc.returncode == 0:
+                run_git(path, ["branch", f"--set-upstream-to={fallback_up}", head_branch])
+                checked_out = True
+    elif head_commit:
+        co_proc = run_git(path, ["checkout", head_commit])
+        checked_out = co_proc.returncode == 0
+
+    if not checked_out:
+        # Fallback to remote HEAD if recorded branch was deleted remotely
+        default_remote = "origin" if "origin" in remotes else next(iter(remotes))
+        sym_proc = run_git(path, ["symbolic-ref", "--quiet", f"refs/remotes/{default_remote}/HEAD"])
+        fallback_ref = sym_proc.stdout.decode("utf-8", errors="replace").strip()
+        if fallback_ref:
+            short = fallback_ref.split("/")[-1]
+            co_proc = run_git(path, ["checkout", "-B", short, f"{default_remote}/{short}"])
+            checked_out = co_proc.returncode == 0
+
+    if not checked_out:
+        rollback_git()
+        return False, f"Failed {path}: could not checkout target branch/commit."
+
+    for b_name, b_meta in branch_map.items():
+        if b_name == head_branch:
+            continue
+        b_upstream = b_meta.get("upstream")
+        b_commit = b_meta.get("commit")
+        if b_upstream:
+            res = run_git(path, ["branch", "--track", b_name, b_upstream])
+            if res.returncode == 0:
+                continue
+        if b_commit:
+            run_git(path, ["branch", b_name, b_commit])
+
+    stub_path.unlink(missing_ok=True)
+    return True, f"Restored {path} (branch: {head_branch or head_commit or 'default'})."
+
+
+def display_rel(path: Path, root: Path) -> str:
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    projects = discover_projects(root)
+    audits = audit_all_projects(projects)
+    audits.sort(key=lambda a: (a.state == "ARCHIVED", -a.size_bytes, str(a.path)))
+
+    if args.json:
+        payload = [
+            {
+                "path": str(a.path),
+                "relative_path": display_rel(a.path, root),
+                "state": a.state,
+                "safe": a.safe,
+                "size_bytes": a.size_bytes,
+                "size_human": format_size(a.size_bytes),
+                "remotes": a.remotes,
+                "head_branch": a.head_branch,
+                "blockers": a.blockers,
+                "preserved_files": a.preserved_files,
+                "archived_at": a.archived_at,
+            }
+            for a in audits
+        ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not audits:
+        print(f"No repositories found under {root}")
+        return 0
+
+    for a in audits:
+        badge = "[ARCHIVED]" if a.state == "ARCHIVED" else ("[SAFE]    " if a.safe else "[UNSAFE]  ")
+        rel = display_rel(a.path, root)
+        note = ""
+        if a.state == "ARCHIVED" and a.archived_at:
+            note = f"archived {a.archived_at[:10]}"
+        elif a.blockers:
+            note = a.blockers[0]
+        elif a.remotes:
+            note = next(iter(a.remotes.values()))
+        print(f"{badge} {format_size(a.size_bytes):>9}  {rel}  ({note})")
+    return 0
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    path = Path(args.path).expanduser().resolve()
+    if not path.exists():
+        print(f"Path not found: {path}", file=sys.stderr)
+        return 1
+    a = audit_project(path)
+    print(f"Path:    {a.path}")
+    print(f"State:   {a.state}" + (" (SAFE to prune)" if a.state == "ACTIVE" and a.safe else ""))
+    print(f"Size:    {format_size(a.size_bytes)}")
+    if a.archived_at:
+        print(f"Archived:{a.archived_at}")
+    if a.head_branch:
+        print(f"HEAD:    {a.head_branch}")
+    elif a.head_commit:
+        print(f"HEAD:    detached @ {a.head_commit[:10]}")
+
+    print("\nRemotes:")
+    if a.remotes:
+        for name, url in a.remotes.items():
+            print(f"  - {name}: {url}")
+    else:
+        print("  (none)")
+
+    print("\nBranches:")
+    if a.branches:
+        for b in a.branches:
+            if b.upstream:
+                up = b.upstream
+            elif b.unpushed_count == 0 and a.remotes:
+                up = "NO UPSTREAM (synced in remote)"
+            else:
+                up = "NO UPSTREAM"
+            tr = f" {b.track}" if b.track else ""
+            print(f"  - {b.name} -> {up}{tr}")
+    else:
+        print("  (none)")
+
+    if a.local_config:
+        print("\nLocal git config (saved):")
+        for k, v in a.local_config.items():
+            print(f"  - {k} = {v}")
+
+    print("\nPreserved local config files:")
+    if a.preserved_files:
+        for f in a.preserved_files:
+            print(f"  - {f}")
+    else:
+        print("  (none)")
+
+    if a.state == "ACTIVE":
+        untracked_trashed = find_unpreserved_untracked(a.path, a.preserved_files)
+        print("\nUntracked/ignored moved to trash (not preserved):")
+        if untracked_trashed:
+            max_items = 50
+            for item in untracked_trashed[:max_items]:
+                print(f"  - {item}")
+            if len(untracked_trashed) > max_items:
+                print(f"  ... and {len(untracked_trashed) - max_items} more")
+        else:
+            print("  (none)")
+
+    if a.blockers:
+        print("\nSafety blockers:")
+        for b in a.blockers:
+            print(f"  ! {b}")
+    return 0
+
+
+def confirm_action(prompt: str) -> bool:
+    gum = shutil.which("gum")
+    if gum and sys.stdin.isatty():
+        proc = subprocess.run([gum, "confirm", prompt], check=False)
+        return proc.returncode == 0
+    reply = input(f"{prompt} [y/N]: ").strip().lower()
+    return reply in ("y", "yes")
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    exit_code = 0
+    for raw in args.paths:
+        p = Path(raw).expanduser().resolve()
+        if not args.dry_run and not args.yes:
+            if not confirm_action(f"Prune contents of {p}?"):
+                print(f"Cancelled {p}")
+                continue
+        ok, msg = prune_project(p, dry_run=args.dry_run, permanent=args.permanent)
+        print(msg)
+        if not ok:
+            exit_code = 1
+    return exit_code
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    exit_code = 0
+    for raw in args.paths:
+        p = Path(raw).expanduser().resolve()
+        ok, msg = restore_project(p, dry_run=args.dry_run)
+        print(msg)
+        if not ok:
+            exit_code = 1
+    return exit_code
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    fzf = shutil.which("fzf")
+    if not fzf:
+        print("'fzf' is required for interactive mode. Use 'ws-repo list' instead.", file=sys.stderr)
+        return 1
+
+    root = Path(args.root).expanduser().resolve()
+    self_bin = str(Path(sys.argv[0]).resolve())
+    last_summary = ""
+
+    while True:
+        projects = discover_projects(root)
+        if not projects:
+            print(f"No repositories found under {root}")
+            return 0
+
+        audits = audit_all_projects(projects)
+        audits.sort(key=lambda a: (a.state == "ARCHIVED", -a.size_bytes, str(a.path)))
+
+        lines: list[str] = []
+        audit_by_path: dict[str, RepoAudit] = {}
+        for a in audits:
+            badge = "[ARCHIVED]" if a.state == "ARCHIVED" else ("[SAFE]    " if a.safe else "[UNSAFE]  ")
+            rel = display_rel(a.path, root)
+            size_str = f"{format_size(a.size_bytes):>9}"
+            lines.append(f"{badge}\t{size_str}\t{rel}\t{a.path}")
+            audit_by_path[str(a.path)] = a
+
+        header = "TAB: multi-select | ENTER: prune SAFE or restore ARCHIVED | CTRL-R: refresh | ESC: quit"
+        if last_summary:
+            header = f"{last_summary}\n{header}"
+
+        try:
+            fzf_proc = subprocess.run(
+                [
+                    fzf,
+                    "--multi",
+                    "--cycle",
+                    "--expect=ctrl-r",
+                    "--delimiter=\t",
+                    "--with-nth=1,2,3",
+                    f"--header={header}",
+                    f"--preview={self_bin} info {{4}}",
+                    "--preview-window=right:50%:wrap",
+                ],
+                input="\n".join(lines),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        except KeyboardInterrupt:
+            return 0
+
+        if fzf_proc.returncode != 0:
+            return 0
+
+        out_lines = fzf_proc.stdout.splitlines()
+        if not out_lines:
+            return 0
+
+        pressed_key = out_lines[0].strip()
+        if pressed_key == "ctrl-r":
+            last_summary = "Refreshed"
+            continue
+
+        selected_paths = [
+            line.split("\t")[3]
+            for line in out_lines[1:]
+            if len(line.split("\t")) >= 4
+        ]
+        if not selected_paths:
+            continue
+
+        to_prune: list[RepoAudit] = []
+        to_restore: list[RepoAudit] = []
+        blocked: list[RepoAudit] = []
+
+        for p_str in selected_paths:
+            a = audit_by_path[p_str]
+            if a.state == "ARCHIVED":
+                to_restore.append(a)
+            elif a.safe:
+                to_prune.append(a)
+            else:
+                blocked.append(a)
+
+        summary_parts: list[str] = []
+        had_warnings = False
+
+        for a in blocked:
+            had_warnings = True
+            print(f"Blocked {display_rel(a.path, root)}: {'; '.join(a.blockers)}")
+        if blocked:
+            summary_parts.append(f"Blocked {len(blocked)} UNSAFE")
+
+        if to_prune:
+            total = format_size(sum(a.size_bytes for a in to_prune))
+            if confirm_action(f"Prune {len(to_prune)} SAFE repo(s) (~{total}) to trash?"):
+                pruned_ok = 0
+                for a in to_prune:
+                    ok, msg = prune_project(a.path, dry_run=args.dry_run, permanent=args.permanent)
+                    print(msg)
+                    if ok:
+                        pruned_ok += 1
+                    else:
+                        had_warnings = True
+                if pruned_ok:
+                    summary_parts.append(f"Pruned {pruned_ok} repo(s) (~{total})")
+
+        if to_restore:
+            if confirm_action(f"Restore {len(to_restore)} ARCHIVED repo(s)?"):
+                restored_ok = 0
+                for a in to_restore:
+                    ok, msg = restore_project(a.path, dry_run=args.dry_run)
+                    print(msg)
+                    if ok:
+                        restored_ok += 1
+                    else:
+                        had_warnings = True
+                if restored_ok:
+                    summary_parts.append(f"Restored {restored_ok} repo(s)")
+
+        last_summary = " | ".join(summary_parts)
+        if had_warnings and sys.stdin.isatty():
+            try:
+                input("\nPress Enter to return to ws-repo...")
+            except (EOFError, KeyboardInterrupt):
+                return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ws-repo",
+        description="Safely dehydrate and hydrate local Git repositories while keeping project directories intact.",
+    )
+    parser.add_argument(
+        "--root",
+        default=str(DEFAULT_ROOT),
+        help=f"Workspace root directory (default: {DEFAULT_ROOT})",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_ui = sub.add_parser("ui", help="Interactive fzf selector (default)")
+    p_ui.add_argument("--dry-run", action="store_true", help="Preview actions without modifying files")
+    p_ui.add_argument("--permanent", action="store_true", help="Permanently delete instead of moving to trash")
+
+    p_list = sub.add_parser("list", help="List all active and archived repositories")
+    p_list.add_argument("--json", action="store_true", help="Output as JSON")
+
+    p_info = sub.add_parser("info", help="Show detailed safety audit or stub metadata for a project")
+    p_info.add_argument("path", help="Project directory path")
+
+    p_prune = sub.add_parser("prune", help="Safely dehydrate one or more active repositories")
+    p_prune.add_argument("paths", nargs="+", help="Project directory path(s)")
+    p_prune.add_argument("--dry-run", action="store_true", help="Preview without modifying files")
+    p_prune.add_argument("--permanent", action="store_true", help="Permanently delete instead of moving to trash")
+    p_prune.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+
+    p_restore = sub.add_parser("restore", help="Hydrate one or more archived repositories in-place")
+    p_restore.add_argument("paths", nargs="+", help="Archived project directory path(s)")
+    p_restore.add_argument("--dry-run", action="store_true", help="Preview without modifying files")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        args.command = "ui"
+        args.dry_run = False
+        args.permanent = False
+
+    handlers = {
+        "ui": cmd_ui,
+        "list": cmd_list,
+        "info": cmd_info,
+        "prune": cmd_prune,
+        "restore": cmd_restore,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
