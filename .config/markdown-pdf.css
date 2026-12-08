@@ -1,0 +1,4 @@
+:not(pre):not(.hljs) > code {
+  color: #24292f !important;
+  background-color: #f0f2f4;
+}
