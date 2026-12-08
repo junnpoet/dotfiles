@@ -28,6 +28,7 @@ require("default.hypr.toggles")
 
 -- Add any other personal Hyprland configuration below.
 o.window("^(org.gnome.clocks)$", { float = true, size = "900 600" })
+o.window("^(org.gnome.Papers)$", { float = true, size = "900 600" })
 o.window("^(xdg-desktop-portal-gtk)$", { float = true, size = "850 650" })
 o.window("^(org.strawberrymusicplayer.strawberry)$", { float = true, size = "1000 600" })
 o.window({ class = "^(org.strawberrymusicplayer.strawberry)$", title = "^(Configuración — Strawberry Music Player)$" }, { float = true, size = "800 550" })
