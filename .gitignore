@@ -8,3 +8,7 @@ __pycache__/
 # Herdr runtime state, logs, and sockets (keep only config.toml)
 .config/herdr/*
 !.config/herdr/config.toml
+
+# Antigravity plugins (keep only gentle-ai-engram)
+.gemini/config/plugins/*
+!.gemini/config/plugins/gentle-ai-engram/
