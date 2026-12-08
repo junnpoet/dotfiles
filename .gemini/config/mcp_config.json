@@ -24,6 +24,15 @@
         "chromium"
       ],
       "command": "playwright"
+    },
+    "powerbi-modeling": {
+      "args": [
+        "-y",
+        "@microsoft/powerbi-modeling-mcp",
+        "--start",
+        "--accept-eula"
+      ],
+      "command": "/home/lucille/.local/share/mise/shims/npx"
     }
   }
 }
