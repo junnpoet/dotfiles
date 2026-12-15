@@ -12,3 +12,7 @@ __pycache__/
 # Antigravity plugins (keep only gentle-ai-engram)
 .gemini/config/plugins/*
 !.gemini/config/plugins/gentle-ai-engram/
+
+# Antigravity CLI runtime plugin shims
+.gemini/antigravity-cli/plugin_cli_shims/
+

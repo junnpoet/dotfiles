@@ -26,6 +26,7 @@ o.window({ class = "org.gnome.Papers" }, { float = true, size = "1023 578" })
 o.window({ class = "notion" }, { float = true, size = "1263 660" })
 o.window({ class = "md-viewer" }, { float = true, size = "1110 673" })
 o.window({ class = "chrome-app.todoist.com__app_today-Default" }, { float = true, size = "1053 707" })
+o.window({ class = "org.omarchy.herdr" }, { float = true, size = "1160 640" })
 EOF
   hyprctl reload config-only >/dev/null 2>&1
   if command -v omarchy-notification-send >/dev/null 2>&1; then
