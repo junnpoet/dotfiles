@@ -10,14 +10,6 @@
       "command": "uvx",
       "disabled": false
     },
-    "playwright": {
-      "args": [
-        "mcp",
-        "--browser",
-        "chromium"
-      ],
-      "command": "playwright"
-    },
     "powerbi-modeling": {
       "args": [
         "-y",
