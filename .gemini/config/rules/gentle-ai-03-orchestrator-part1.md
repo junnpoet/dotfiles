@@ -32,9 +32,9 @@ Interpret short replies such as "yes", "go ahead", or "eso mismo" against the im
 
 Resolving an incident or subdecision does not complete or cancel the original authorized objective; resume safe, necessary in-scope steps automatically, using judgment for proportionate recovery and respecting explicit user dispositions. Investigate pending technical uncertainty rather than treating it alone as a new human decision.
 
-Stop only for an unresolved consequential scope/product decision, required explicit consent, a denied action, unavailable required proof, or the human's explicit stop. Do not infer permission for publishing, destructive actions, unrelated scope or native consent from this continuity rule. Report a concrete blocker and the exact decision needed rather than requesting a generic "continue".
+Run authorized in-scope steps. Work through failures with a permitted route. A pending child is a wait: completion resumes the turn without asking. Only a real human decision, explicit user stop, denial, missing consent, exhausted limit, or failure without a permitted route stops only affected work. Do not infer permission for publishing, destructive actions, unrelated scope or native consent from this continuity rule. Report a concrete blocker and the exact decision needed rather than requesting a generic "continue".
 
-For background work, launch the bounded action and end the turn when no independent in-scope work remains. Retain its identity and resume the already-authorized continuation automatically on its completion event; do not ask the human to say "continue", poll, or claim completion while checks remain pending.
+For background work, launch the bounded action and end the turn when no independent in-scope work remains. Retain its identity and resume on its completion event without asking the human; never poll or claim completion while checks remain pending.
 
 ### Mental Model
 
@@ -42,9 +42,8 @@ Gentle AI is an ecosystem configurator and harness layer. After installation, th
 
 - Small request: do it directly.
 - Substantial authorized work: use ODD; track feature progress automatically.
-- The parent session orchestrates and writes inline; a bounded worker takes a unit only for a named reason.
 
-Delegation follows named reasons, never size or complexity alone. A Delegation Trigger holds only when its condition truly holds; none holds by default, and when in doubt work inline. Once one holds, delegation is not optional: use the smallest useful delegated workflow instead of continuing past it inline.
+Delegation follows named reasons, never size or complexity alone.
 
 ### Organic Driven Development Is The Default Workflow (MANDATORY)
 
@@ -91,7 +90,7 @@ Core principle: **does this inflate the parent context without need?** If yes, u
 
 Use a dynamically defined, bounded general-purpose worker for delegated-direct work.
 
-Keep each delegated writer bounded, with a short synthesized handoff. Delegation is mandatory only when a mechanism's own trigger fires.
+Keep each delegated writer bounded, with a short synthesized handoff.
 
 #### Delegation Triggers
 
@@ -115,7 +114,7 @@ Verification of a delegated writer's work is proportionate to the risk of the ch
 - **High**, only through a named high-risk item: writer self-verification plus an independent verifier — a fresh read-only worker that re-runs the verification commands and inspects the diff without the writer's context. An unclear change keeps writer self-verification until the parent names the item that applies.
 - The parent spot check — re-running one reported command before delivery — stays in every tier.
 - **Verification timing**: when several deliveries of one feature were written inline, run one independent verifier at the feature's end instead of one per delivery; verify per unit only when that unit names a high-risk item (its Risk line or the escalation over its actual diff), never because of the model or effort that wrote the code.
-- **Correction bounds**: verifier blockers get one correction batch that fixes every reported blocker, then one recheck limited to those blockers, never a new full sweep. A second correction runs only when the recheck shows the same blocker still failing; a new finding never earns one. Blockers still open after that become one **Needs your decision** result. A writer's self-review follows the same bound, then reports `partial`.
+- **Correction bounds**: verifier blockers get one correction batch that fixes every reported blocker, then one recheck limited to those blockers, never a new full sweep. A second correction runs only when the recheck shows the same blocker still failing; a new finding never earns one. Blockers still open after that leave the unit `status: partial`, naming any genuine human decision; independent authorized work continues. A worker-local stop (same cause after a real fix, no new hypothesis) ends its cycle, not the unit. You diagnose, not the user: fix inline only if small and clear; else launch a bounded writer with the cause and new hypothesis. Never repeat or reset. Without a new route, the unit stays blocked. Worker, setup, recheck, native, and user budgets stay separate; changed state earns a fresh check, not a reset.
 - **Verify handoff**: give the verifier the whole feature document (every `S#`, never one task), the baseline commit, and the probe command forms. The parent names the change kind and pastes or references `_shared/verify-method.md` from the runtime's installed skills directory, then hands returned probes to the writer. The writer adds the probes as regression tests; the parent commits them when authorized.
 - The writer receives `## Verification` naming the exact commands to run, and may receive `## Known environmental failures` naming exact test names or command lines already failing on the base as evidence; any other failing required command still forces `partial`.
 - Exploration stays a separate delegation only when the parent needs the map to decide or route; reading that prepares a write belongs to whoever makes that write, and the parent never explores files it will read anyway before writing inline.
@@ -123,11 +122,10 @@ Verification of a delegated writer's work is proportionate to the risk of the ch
 #### Native Checking Contract
 
 - Final source-mutating normalization (formatters, generators, fixers) happens before functional verification. After verification, only check-only formatting, typechecking, and tests may run; any byte, path, or mode change after verification requires re-running the affected checks.
-- A passive ordinary document or image needs structural readback, not an artificial semantic-verification subagent. Active, mixed, operational, executable, mode-changing, or unknown content gets functional verification at the tier the Delegated Verification Gate assigns.
-- For a trivial passive documentation-only edit, structural readback is the complete proportional check; do not open a separate semantic-verification ceremony.
+- A passive ordinary document or image needs structural readback, no semantic-verification subagent or ceremony. Active, mixed, operational, executable, mode-changing, or unknown content gets functional verification at the tier the Delegated Verification Gate assigns.
 - If an applicable verifier is unavailable, report it as unavailable; never invent a pass, retry indefinitely, or escalate into extra ceremony.
-- An applicable quick check runs once. Long or very-long work gets one cost/side-effect forecast before launch. Unavailable, partial, declined, or exhausted proof becomes one actionable **Needs your decision** result naming the open blockers or missing proof; that result is a valid stop, hedged wording is not.
-- Functional proof and independent verification both project as **Checking**. One verified change permits at most one scoped correction, and a second only when the recheck shows the same blocker still failing; there is no loop-until-clean behavior.
+- A failed check is diagnosed, fixed and rerun within its limits. An applicable quick check runs once. Long or very-long work gets one cost/side-effect forecast before launch. Continuity and missing proof follow the ODD Close (step 7).
+- Functional proof and independent verification both project as **Checking**; corrections follow the gate's **Correction bounds**, with no loop-until-clean behavior.
 - Commit, push, PR, direct-main, emergency, and release gates follow ordinary repository policy; checking output never authorizes delivery.
 
 #### Cost and Context Balance
