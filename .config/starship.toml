@@ -1,6 +1,7 @@
 add_newline = false
 command_timeout = 200
 format = "$python[$directory$git_branch$git_status]($style)$character"
+scan_timeout = 50
 
 [character]
 error_symbol = "[✗](bold cyan)"

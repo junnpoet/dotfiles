@@ -24,7 +24,8 @@ o.window({ class = "codium" }, { float = true, size = "1088 648" })
 o.window({ class = "com.microsoft.VSCode" }, { float = true, size = "1088 648" })
 o.window({ class = "org.gnome.Papers" }, { float = true, size = "1023 578" })
 o.window({ class = "notion" }, { float = true, size = "1263 660" })
-o.window({ class = "foot" }, { float = true, size = "1210 640" })
+o.window({ class = "md-viewer" }, { float = true, size = "1110 673" })
+o.window({ class = "chrome-app.todoist.com__app_today-Default" }, { float = true, size = "1053 707" })
 EOF
   hyprctl reload config-only >/dev/null 2>&1
   if command -v omarchy-notification-send >/dev/null 2>&1; then
