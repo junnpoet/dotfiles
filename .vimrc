@@ -9,6 +9,10 @@ function! s:ApplyLightUiHighlights() abort
   highlight LineNr ctermfg=240 guifg=#585858
   highlight CursorLineNr ctermfg=235 cterm=bold guifg=#262626 gui=bold
   highlight SignColumn ctermbg=NONE guibg=NONE
+  highlight GitGutterAdd          ctermfg=White guifg=#ffffff ctermbg=NONE guibg=NONE
+  highlight GitGutterChange       ctermfg=White guifg=#ffffff ctermbg=NONE guibg=NONE
+  highlight GitGutterDelete       ctermfg=White guifg=#ffffff ctermbg=NONE guibg=NONE
+  highlight GitGutterChangeDelete ctermfg=White guifg=#ffffff ctermbg=NONE guibg=NONE
 endfunction
 
 augroup LightUiHighlights

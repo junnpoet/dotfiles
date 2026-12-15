@@ -4,7 +4,8 @@ onboarding = false
 
 [theme]
 # Use built-in light theme so workspace/tab badges stay readable with a light foot palette.
-name = "one-light"
+# name = "one-light" (for Flexoki Light theme in Omarchy)
+name = "terminal"
 
 auto_switch = false
 # [theme.custom]
