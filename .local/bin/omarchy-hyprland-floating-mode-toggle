@@ -28,6 +28,8 @@ o.window({ class = "md-viewer" }, { float = true, size = "1110 673" })
 o.window({ class = "chrome-app.todoist.com__app_today-Default" }, { float = true, size = "1053 640" })
 o.window({ class = "org.omarchy.herdr" }, { float = true, size = "1160 640" })
 o.window({ class = "folio" }, { float = true, size = "891 618" })
+o.window({ class = "mpv" }, { float = true, size = "850 550" })
+o.window({ class = "chrome-web.whatsapp.com__-Default" }, { float = true, size = "1144 645" })
 EOF
   hyprctl reload config-only >/dev/null 2>&1
   if command -v omarchy-notification-send >/dev/null 2>&1; then
