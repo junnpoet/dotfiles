@@ -56,7 +56,8 @@
           "id": "omarchy.tray",
           "pinned": [
             "Strawberry",
-            "toolbox"
+            "toolbox",
+            "chrome_status_icon_1"
           ]
         },
         {
