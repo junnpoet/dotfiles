@@ -1,4 +1,5 @@
 [settings.upgrade]
 
 [tools]
+bun = "latest"
 node = "26.13.0"
