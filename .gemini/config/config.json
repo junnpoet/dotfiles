@@ -1,5 +1,15 @@
 {
   "plugins": {
+    "figma": {
+      "installProvenance": {
+        "installedAt": "2026-12-30T03:24:48.516442626Z"
+      },
+      "installedFrom": {
+        "id": "antigravity-plugins-partners/plugin/figma",
+        "marketplace": "antigravity-plugins-partners",
+        "version": "2.2.239-agy.82ddeba0"
+      }
+    },
     "gdocs": {
       "installedFrom": {
         "id": "antigravity-plugins-official/plugin/gdocs",
