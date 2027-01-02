@@ -303,6 +303,60 @@ class WsRepoTests(unittest.TestCase):
         self.assertNotIn("backend/.env", trashed_section)
         self.assertNotIn("README.md", trashed_section)
 
+    def test_info_with_size_bytes_skips_du_and_ui_refreshes_incrementally(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        repo_a, _ = self.make_synced_repo("0_Work/RepoA")
+        repo_b, _ = self.make_synced_repo("0_Work/RepoB")
+
+        # 1) ws-repo info --size-bytes must skip dir_size_bytes
+        buf = io.StringIO()
+        info_args = ws_repo.build_parser().parse_args(["info", "--size-bytes", "2048", str(repo_a)])
+        with mock.patch.object(ws_repo, "dir_size_bytes", side_effect=AssertionError("should not call dir_size_bytes")):
+            with redirect_stdout(buf):
+                rc = ws_repo.cmd_info(info_args)
+        self.assertEqual(rc, 0)
+        self.assertIn("Size:    2.0 KB", buf.getvalue())
+
+        # 2) cmd_ui incremental refresh only re-audits mutated repo_a, not repo_b
+        ui_args = ws_repo.build_parser().parse_args(["--root", str(self.workspace), "ui", "--permanent"])
+        audited_paths: list[Path] = []
+        orig_audit = ws_repo.audit_project
+
+        def spy_audit(path, **kw):
+            audited_paths.append(Path(path).resolve())
+            return orig_audit(path, **kw)
+
+        calls = 0
+        orig_run = subprocess.run
+        orig_which = ws_repo.shutil.which
+
+        def fake_run(cmd, *a, **kw):
+            nonlocal calls
+            if cmd and Path(cmd[0]).name == "fzf":
+                calls += 1
+                if calls == 1:
+                    # Select only RepoA
+                    repo_a_line = next(l for l in kw["input"].splitlines() if "RepoA" in l)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="\n" + repo_a_line + "\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 130, stdout="", stderr="")
+            return orig_run(cmd, *a, **kw)
+
+        with (
+            mock.patch.object(ws_repo, "audit_project", side_effect=spy_audit),
+            mock.patch.object(ws_repo.shutil, "which", side_effect=lambda name: "/usr/bin/fzf" if name == "fzf" else orig_which(name)),
+            mock.patch.object(ws_repo.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(ws_repo, "confirm_action", return_value=True),
+        ):
+            rc = ws_repo.cmd_ui(ui_args)
+
+        self.assertEqual(rc, 0)
+        # RepoB audited only once (initial scan); RepoA audited on initial scan + prune + incremental refresh
+        self.assertEqual(audited_paths.count(repo_b.resolve()), 1)
+        self.assertGreaterEqual(audited_paths.count(repo_a.resolve()), 2)
+
     def test_branch_without_upstream_is_safe_when_commits_in_remote_and_restores(self) -> None:
         repo, _ = self.make_synced_repo("0_Work/MergedNoUpstream")
         # Create local branch with no upstream pointing to commit already in origin/main

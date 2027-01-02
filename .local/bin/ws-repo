@@ -167,12 +167,12 @@ def dir_size_bytes(path: Path) -> int:
     return total
 
 
-def audit_all_projects(projects: list[Path]) -> list[RepoAudit]:
+def audit_all_projects(projects: list[Path], *, detailed: bool = True) -> list[RepoAudit]:
     if len(projects) <= 1:
-        return [audit_project(p) for p in projects]
+        return [audit_project(p, detailed=detailed) for p in projects]
     workers = min(8, len(projects))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(audit_project, projects))
+        return list(pool.map(lambda p: audit_project(p, detailed=detailed), projects))
 
 
 def discover_projects(root: Path) -> list[Path]:
@@ -285,17 +285,24 @@ def find_unpreserved_untracked(repo_path: Path, preserved_files: Iterable[str]) 
 
 
 def read_remotes(repo_path: Path) -> dict[str, str]:
-    proc = run_git(repo_path, ["remote"])
+    proc = run_git(repo_path, ["remote", "-v"])
     if proc.returncode != 0:
         return {}
     remotes: dict[str, str] = {}
-    for name in proc.stdout.decode("utf-8", errors="replace").splitlines():
-        name = name.strip()
-        if not name:
+    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
             continue
-        url_proc = run_git(repo_path, ["remote", "get-url", name])
-        if url_proc.returncode == 0:
-            remotes[name] = url_proc.stdout.decode("utf-8", errors="replace").strip()
+        name = parts[0].strip()
+        rest = parts[1].strip()
+        if not name or not rest:
+            continue
+        if rest.endswith(" (fetch)"):
+            remotes[name] = rest[: -len(" (fetch)")].strip()
+        elif name not in remotes:
+            url = rest.rsplit(" ", 1)[0].strip()
+            if url:
+                remotes[name] = url
     return remotes
 
 
@@ -315,8 +322,13 @@ def read_local_git_config(repo_path: Path) -> dict[str, str]:
     return result
 
 
-def audit_project(path: Path) -> RepoAudit:
-    size = dir_size_bytes(path)
+def audit_project(
+    path: Path,
+    *,
+    detailed: bool = True,
+    known_size_bytes: int | None = None,
+) -> RepoAudit:
+    size = known_size_bytes if known_size_bytes is not None else dir_size_bytes(path)
     stub_file = path / STUB_FILENAME
     git_entry = path / ".git"
 
@@ -448,8 +460,9 @@ def audit_project(path: Path) -> RepoAudit:
                     blockers.append("submodule has uncommitted or unpushed changes")
                     break
 
-    audit.local_config = read_local_git_config(path)
-    audit.preserved_files = find_preserved_files(path)
+    if detailed:
+        audit.local_config = read_local_git_config(path)
+        audit.preserved_files = find_preserved_files(path)
     audit.blockers = blockers
     audit.safe = len(blockers) == 0
     return audit
@@ -687,7 +700,7 @@ def display_rel(path: Path, root: Path) -> str:
 def cmd_list(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
     projects = discover_projects(root)
-    audits = audit_all_projects(projects)
+    audits = audit_all_projects(projects, detailed=args.json)
     audits.sort(key=lambda a: (a.state == "ARCHIVED", -a.size_bytes, str(a.path)))
 
     if args.json:
@@ -733,7 +746,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     if not path.exists():
         print(f"Path not found: {path}", file=sys.stderr)
         return 1
-    a = audit_project(path)
+    a = audit_project(path, detailed=True, known_size_bytes=args.size_bytes)
     print(f"Path:    {a.path}")
     print(f"State:   {a.state}" + (" (SAFE to prune)" if a.state == "ACTIVE" and a.safe else ""))
     print(f"Size:    {format_size(a.size_bytes)}")
@@ -840,24 +853,37 @@ def cmd_ui(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
     self_bin = str(Path(sys.argv[0]).resolve())
     last_summary = ""
+    audit_by_path: dict[str, RepoAudit] = {}
+    needs_full_scan = True
+    dirty_paths: list[Path] = []
 
     while True:
-        projects = discover_projects(root)
-        if not projects:
-            print(f"No repositories found under {root}")
-            return 0
+        if needs_full_scan:
+            projects = discover_projects(root)
+            if not projects:
+                print(f"No repositories found under {root}")
+                return 0
+            audits = audit_all_projects(projects, detailed=False)
+            audit_by_path = {str(a.path): a for a in audits}
+            needs_full_scan = False
+            dirty_paths = []
+        elif dirty_paths:
+            refreshed = audit_all_projects(dirty_paths, detailed=False)
+            for a in refreshed:
+                audit_by_path[str(a.path)] = a
+            dirty_paths = []
 
-        audits = audit_all_projects(projects)
-        audits.sort(key=lambda a: (a.state == "ARCHIVED", -a.size_bytes, str(a.path)))
+        audits = sorted(
+            audit_by_path.values(),
+            key=lambda a: (a.state == "ARCHIVED", -a.size_bytes, str(a.path)),
+        )
 
         lines: list[str] = []
-        audit_by_path: dict[str, RepoAudit] = {}
         for a in audits:
             badge = "[ARCHIVED]" if a.state == "ARCHIVED" else ("[SAFE]    " if a.safe else "[UNSAFE]  ")
             rel = display_rel(a.path, root)
             size_str = f"{format_size(a.size_bytes):>9}"
-            lines.append(f"{badge}\t{size_str}\t{rel}\t{a.path}")
-            audit_by_path[str(a.path)] = a
+            lines.append(f"{badge}\t{size_str}\t{rel}\t{a.path}\t{a.size_bytes}")
 
         header = "TAB: multi-select | ENTER: prune SAFE or restore ARCHIVED | CTRL-R: refresh | ESC: quit"
         if last_summary:
@@ -873,7 +899,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
                     "--delimiter=\t",
                     "--with-nth=1,2,3",
                     f"--header={header}",
-                    f"--preview={self_bin} info {{4}}",
+                    f"--preview={self_bin} info --size-bytes {{5}} {{4}}",
                     "--preview-window=right:50%:wrap",
                 ],
                 input="\n".join(lines),
@@ -894,6 +920,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
         pressed_key = out_lines[0].strip()
         if pressed_key == "ctrl-r":
             last_summary = "Refreshed"
+            needs_full_scan = True
             continue
 
         selected_paths = [
@@ -935,6 +962,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
                     print(msg)
                     if ok:
                         pruned_ok += 1
+                        dirty_paths.append(a.path)
                     else:
                         had_warnings = True
                 if pruned_ok:
@@ -948,6 +976,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
                     print(msg)
                     if ok:
                         restored_ok += 1
+                        dirty_paths.append(a.path)
                     else:
                         had_warnings = True
                 if restored_ok:
@@ -982,6 +1011,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_info = sub.add_parser("info", help="Show detailed safety audit or stub metadata for a project")
     p_info.add_argument("path", help="Project directory path")
+    p_info.add_argument("--size-bytes", type=int, default=None, help=argparse.SUPPRESS)
 
     p_prune = sub.add_parser("prune", help="Safely dehydrate one or more active repositories")
     p_prune.add_argument("paths", nargs="+", help="Project directory path(s)")
